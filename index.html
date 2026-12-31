@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ragnarök world globe</title>
+<meta name="claude:search" content="A spinning fantasy world globe for a tabletop D&D campaign. Drag to turn it, click places to read about them, and use DM tools to lift the fog of war, add places and save the world file.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IM+Fell+English+SC&family=Inter:wght@400;600&display=swap">
+<style>
+/* layout: full-screen globe, title top left, DM toolbar at the bottom, place card on the right */
+:root{--sky:#123d1c;--panel:#18242cee;--ink:#e8e2cf;--dim:#9fb0b5;--gold:#d6b36a;--line:#3b4f59;color-scheme:dark;
+--display:'IM Fell English SC',Georgia,serif;--ui:Inter,system-ui,sans-serif}
+html,body{height:100%}
+body{margin:0;background:var(--sky);color:var(--ink);font:14px/1.45 var(--ui);overflow:hidden}
+#stage{position:fixed;inset:0;touch-action:none}
+canvas{width:100%;height:100%;display:block;cursor:grab}
+#stage.brush canvas{cursor:crosshair}
+#labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.lab{position:absolute;left:0;top:0;pointer-events:auto;background:none;border:0;padding:0;color:var(--ink);font:12px var(--ui);text-shadow:0 0 3px #000,0 1px 2px #000;white-space:nowrap;cursor:pointer;transform-origin:0 0;border-radius:4px}
+.lab svg{display:block;width:21px;height:21px;margin:auto}
+.lab span{position:absolute;left:50%;top:100%;transform:translateX(-50%);display:none}
+.lab.named span,.lab:hover span,.lab:focus-visible span{display:block}
+.lab.flat{font:400 25px var(--ui);color:#e6ecf0b8;text-align:center;line-height:1.05;text-shadow:0 0 4px #0008}
+.lab.region{font-size:12px}
+.lab.fogged{opacity:.5}
+header{position:fixed;top:calc(env(safe-area-inset-top,0px) + 12px);left:max(16px,env(safe-area-inset-left,0px));pointer-events:none}
+h1{margin:0;font:400 26px var(--display);letter-spacing:.04em}
+header p{margin:0;color:var(--dim);font-size:12px}
+button,input,select,textarea{font:inherit;color:var(--ink);background:#223440;border:1px solid var(--line);border-radius:6px;padding:7px 11px}
+button{cursor:pointer}
+button[aria-pressed=true]{background:var(--gold);border-color:var(--gold);color:#1a140a;font-weight:600}
+:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+#bar{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);display:flex;flex-wrap:wrap;gap:6px;justify-content:center;align-items:center;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));pointer-events:none}
+#bar>*{pointer-events:auto}
+#tools{display:contents}
+#tools[hidden]{display:none}
+#bar label{display:flex;gap:6px;align-items:center;background:var(--panel);border-radius:6px;padding:5px 10px}
+#card{position:fixed;top:calc(env(safe-area-inset-top,0px) + 80px);right:max(16px,env(safe-area-inset-right,0px));width:min(320px,calc(100% - 32px));max-height:calc(100% - 220px);overflow:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;box-sizing:border-box;display:flex;flex-direction:column;gap:9px}
+#card h2{margin:0;font:400 23px var(--display)}
+#card p{margin:0;white-space:pre-wrap}
+#card small{color:var(--dim)}
+#card textarea{min-height:100px;resize:vertical}
+#card .row{display:flex;gap:6px;flex-wrap:wrap}
+#music{position:fixed;top:calc(env(safe-area-inset-top,0px) + 14px);right:max(16px,env(safe-area-inset-right,0px));background:var(--panel)}
+#music[aria-pressed=true]{background:var(--gold)}
+#msg{position:fixed;left:50%;top:42%;transform:translate(-50%,-50%);color:var(--dim);text-align:center;width:80%}
+</style>
+<style>[hidden]{display:none!important}</style>
+</head>
+<body>
+<div id="stage"><canvas id="gl" tabindex="0" aria-label="World globe. Arrow keys turn it, plus and minus zoom."></canvas><div id="labels"></div></div>
+<header><h1>Ragnarök</h1><p id="hint">Drag to turn · Scroll or pinch to zoom in to the map</p></header>
+<div id="msg">Raising the continents…</div>
+<aside id="card" hidden></aside>
+<button id="music" aria-pressed="false">♪ Music off</button>
+<nav id="bar">
+  <button id="dm" aria-pressed="false">DM tools</button>
+  <div id="tools" hidden>
+    <button data-tool="move" aria-pressed="true">Move</button>
+    <button data-tool="reveal">Reveal</button>
+    <button data-tool="cover">Cover</button>
+    <button data-tool="add">Add place</button>
+    <label>Brush <input id="size" type="range" min="2" max="25" value="7" style="width:90px;padding:0"></label>
+    <button id="undo">Undo fog</button>
+    <button id="publish" hidden>Publish</button>
+    <button id="save">Backup</button>
+  </div>
+</nav>
+<script>
+'use strict';
+const $=s=>document.querySelector(s), D=Math.PI/180;
+// ---- GitHub: on the published site, DM tools need the owner's key, and Publish commits world.json to the repository
+const onPages=location.hostname.endsWith('.github.io'),TOKEN='ragnarok-gh-token';let token='',unlocked=!onPages;
+function repoInfo(){const owner=location.hostname.split('.')[0],segs=location.pathname.replace(/[^/]*$/,'').split('/').filter(Boolean);
+ const repo=segs.shift()||location.hostname;return {owner,repo,file:[...segs,'world.json'].join('/'),url:'https://api.github.com/repos/'+owner+'/'+repo}}
+const api=(url,opts={})=>fetch(url,{cache:'no-store',...opts,headers:{Accept:'application/vnd.github+json',Authorization:'Bearer '+token}});
+async function unlock(key){token=key.trim();const r=await api(repoInfo().url);
+ if(r.status===401)throw new Error('GitHub did not accept that key. Check that you copied all of it and that it has not expired.');
+ if(!r.ok)throw new Error('GitHub could not open '+repoInfo().owner+'/'+repoInfo().repo+' (error '+r.status+').');
+ if(!(await r.json()).permissions?.push)throw new Error('That key cannot change this repository.');
+ unlocked=true;try{localStorage.setItem(TOKEN,token)}catch(e){}}
+function forget(){token='';unlocked=false;try{localStorage.removeItem(TOKEN)}catch(e){}}
+function askKey(){
+ selected=null;card.textContent='';card.hidden=false;stale=true;
+ const key=el('input',{type:'password',id:'key',ariaLabel:'GitHub key',placeholder:'github_pat_…',autocomplete:'off'}),status=el('small');
+ const go=el('button',{textContent:'Unlock',async onclick(){status.textContent='Checking…';try{await unlock(key.value);close();enterDM()}catch(e){status.textContent=e.message}}});
+ key.onkeydown=e=>{if(e.key==='Enter')go.onclick()};
+ card.append(el('h2',{textContent:'DM key'}),el('p',{textContent:'Paste your GitHub key. It stays in this browser.'}),key,status,el('div',{className:'row'},go,el('button',{textContent:'Close',onclick:close})));key.focus()}
+let publishing=false;
+async function publish(){
+ if(publishing)return;publishing=true;const b=$('#publish');b.textContent='Publishing…';
+ selected=null;card.textContent='';card.hidden=false;stale=true;
+ const status=el('p',{textContent:'Saving to GitHub…'});
+ card.append(el('h2',{textContent:'Publish'}),status,el('div',{className:'row'},el('button',{textContent:'Close',onclick:close}),el('button',{textContent:'Forget my key',onclick(){forget();close();if(dm)$('#dm').onclick()}})));
+ try{const i=repoInfo(),url=i.url+'/contents/'+i.file;
+  world.at=Date.now();keep(false);
+  const old=await api(url);if(!old.ok&&old.status!==404)throw new Error('GitHub error '+old.status);
+  const bytes=new TextEncoder().encode(JSON.stringify(world));let bin='';for(const c of bytes)bin+=String.fromCharCode(c);
+  const r=await api(url,{method:'PUT',body:JSON.stringify({message:'Update world map',content:btoa(bin),sha:old.ok?(await old.json()).sha:undefined})});
+  if(!r.ok)throw new Error(r.status===403||r.status===404?'Your key is not allowed to write. Give it Contents: Read and write.':'GitHub error '+r.status);
+  status.textContent='Published. Players will see it in a minute or two, after they reload.'}
+ catch(e){status.textContent='Not published. '+e.message+' Your changes are still saved in this browser.'}
+ publishing=false;b.textContent='Publish'}
+
+const P=(id,name,type,lat,lon,note)=>({id,name,type,lat,lon,note});
+const DEFAULT={version:1,
+ places:[],
+ fog:[[29,-20,22,0]]};
+
+const canvas=$('#gl'), stage=$('#stage'), card=$('#card');
+const gl=canvas.getContext('webgl2',{antialias:false,alpha:false,powerPreference:'high-performance'});
+if(!gl){$('#msg').textContent='This browser cannot draw the globe (WebGL 2 is missing).';throw new Error('no webgl2')}
+
+const VS=`#version 300 es
+void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.-1.,0,1);}`;
+const NOISE=`
+float hash(ivec3 q){uvec3 v=uvec3(q+1000);uint h=v.x*374761393u+v.y*668265263u+v.z*2147483647u;h=(h^(h>>13))*1274126177u;return float((h^(h>>16))&0xffffu)/65535.;}
+float noise(vec3 p){ivec3 i=ivec3(floor(p));vec3 f=fract(p);f=f*f*(3.-2.*f);
+ float a=mix(hash(i),hash(i+ivec3(1,0,0)),f.x),b=mix(hash(i+ivec3(0,1,0)),hash(i+ivec3(1,1,0)),f.x);
+ float c=mix(hash(i+ivec3(0,0,1)),hash(i+ivec3(1,0,1)),f.x),d=mix(hash(i+ivec3(0,1,1)),hash(i+ivec3(1,1,1)),f.x);
+ return mix(mix(a,b,f.y),mix(c,d,f.y),f.z);}
+float fbm(vec3 p,int n){float s=0.,a=.5;for(int i=0;i<n;i++){s+=a*noise(p);p=p*2.03+vec3(1.7,9.2,3.1);a*=.5;}return s/(1.-exp2(-float(n)));}`;
+
+const HEX=(()=>{const t=(1+Math.sqrt(5))/2,V=[[-1,t,0],[1,t,0],[-1,-t,0],[1,-t,0],[0,-1,t],[0,1,t],[0,-1,-t],[0,1,-t],[t,0,-1],[t,0,1],[-t,0,-1],[-t,0,1]].map(v=>v.map(n=>n/Math.hypot(...v)));
+ const F=[[0,11,5],[0,5,1],[0,1,7],[0,7,10],[0,10,11],[1,5,9],[5,11,4],[11,10,2],[10,7,6],[7,1,8],[3,9,4],[3,4,2],[3,2,6],[3,6,8],[3,8,9],[4,9,5],[2,4,11],[6,2,10],[8,6,7],[9,8,1]];
+ const v3=v=>`vec3(${v.map(n=>n.toFixed(7))})`;
+ const inv=(a,b,c)=>{const x=(u,v)=>[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]],r=[x(b,c),x(c,a),x(a,b)],d=a[0]*r[0][0]+a[1]*r[0][1]+a[2]*r[0][2];return [0,1,2].map(k=>v3(r.map(row=>row[k]/d)))};
+ return `const vec3 FV[60]=vec3[](${F.flatMap(f=>f.map(i=>v3(V[i])))});
+const mat3 FI[20]=mat3[](${F.map(f=>`mat3(${inv(...f.map(i=>V[i]))})`)});
+const vec3 FC[20]=vec3[](${F.map(f=>{const c=[0,1,2].map(k=>V[f[0]][k]+V[f[1]][k]+V[f[2]][k]);return v3(c.map(n=>n/Math.hypot(...c)))})});
+vec3 tile(vec3 p){int k=0;float best=-2.;for(int i=0;i<20;i++){float d=dot(p,FC[i]);if(d>best){best=d;k=i;}}
+ mat3 m=mat3(FV[k*3],FV[k*3+1],FV[k*3+2]);vec3 b=FI[k]*p;b*=72./(b.x+b.y+b.z);
+ vec3 r=floor(b+.5),e=abs(r-b);
+ if(e.x>e.y&&e.x>e.z)r.x=72.-r.y-r.z;else if(e.y>e.z)r.y=72.-r.x-r.z;else r.z=72.-r.x-r.y;
+ return normalize(m*r);}`})();
+
+// lobes of each continent: lat, lon, radius in degrees
+const LOBES=[[36,-22,25],[48,-44,15],[25,-4,13],
+ [42,122,24],[55,150,15],[30,100,12],
+ [-34,-62,22],[-52,-44,13],[-28,-84,11],
+ [-34,68,23],[-46,96,14],[-25,45,11],
+ [33,42,4],[50,55,3],[-30,6,5],[-44,150,4],[27,-150,5],[-22,-150,3],[46,-120,3]];
+const vec=(lat,lon)=>[Math.cos(lat*D)*Math.sin(lon*D),Math.sin(lat*D),Math.cos(lat*D)*Math.cos(lon*D)];
+const BAKE=`#version 300 es
+precision highp float;precision highp int;out vec4 o;uniform vec2 size;
+${NOISE}
+const vec4 L[${LOBES.length}]=vec4[](${LOBES.map(l=>`vec4(${vec(l[0],l[1]).map(n=>n.toFixed(5))},${(l[2]*D).toFixed(5)})`)});
+float height(vec3 p){
+ vec3 w=vec3(fbm(p*2.6,5),fbm(p*2.6+11.,5),fbm(p*2.6+23.,5))-.5;
+ vec3 q=normalize(p+w*.55);float h=-1.;
+ for(int i=0;i<L.length();i++)h=max(h,1.-acos(clamp(dot(q,L[i].xyz),-1.,1.))/L[i].w);
+ // the Long Sea: a strip of open water that circles the world
+ float lo=atan(q.x,q.z),strip=abs(degrees(asin(q.y))-6.*sin(lo*2.+.6)-3.*sin(lo*5.));
+ h=min(h,(strip-9.)/16.);
+ return h+(fbm(p*9.,6)-.5)*.75-.14;}
+${HEX}
+void main(){
+ vec2 uv=gl_FragCoord.xy/size;float lon=(uv.x-.5)*6.2831853,lat=(uv.y-.5)*3.14159265;
+ vec3 pix=vec3(cos(lat)*sin(lon),sin(lat),cos(lat)*cos(lon)),p=tile(pix);
+ float h=height(p),al=abs(p.y),a=degrees(asin(al))+(fbm(p*5.,4)-.5)*22.;
+ float grain=fbm(pix*130.,3)-.5,tone=noise(p*97.)-.5;
+ float ridge=1.-abs(fbm(p*7.+31.,5)*2.-1.);
+ float mount=smoothstep(.84,.97,ridge)*smoothstep(.42,.62,fbm(p*2.+5.,3))*step(.03,h);
+ vec3 c;
+ if(h>0.){
+  float wet=fbm(p*4.+57.,5),frost=fbm(p*11.+19.,5);
+  c=mix(vec3(.47,.46,.38),vec3(.34,.38,.30),smoothstep(.35,.65,wet));
+  c=mix(c,vec3(.42,.35,.27),smoothstep(.50,.38,wet));
+  float wood=smoothstep(.53,.59,wet)*step(a,60.);
+  c=mix(c,vec3(.15,.23,.21),wood);
+  vec3 snow=vec3(.76,.79,.81);
+  c=mix(c,snow,smoothstep(.50,.66,frost+(a-42.)*.007)*(1.-wood*.6));
+  c=mix(c,snow,smoothstep(57.,68.,a));
+  c=mix(c,mix(vec3(.34,.31,.29),vec3(.86,.88,.90),smoothstep(.3,.75,mount)),min(1.,mount*1.6));
+  c+=grain*(.14+mount*.3)+tone*.09;
+ }else{
+  c=mix(vec3(.13,.20,.28),vec3(.075,.105,.16),smoothstep(0.,.07,-h));
+  c+=grain*.015;
+  if(a>61.)c=vec3(.37,.45,.54)+tone*.05+grain*.04;
+ }
+ o=vec4(c,h>0.?1.:0.);}`;
+
+const TILES=`#version 300 es
+precision highp float;out vec4 o;uniform vec2 size;
+${HEX}
+void main(){vec2 uv=gl_FragCoord.xy/size;float lon=(uv.x-.5)*6.2831853,lat=(uv.y-.5)*3.14159265;
+ o=vec4(tile(vec3(cos(lat)*sin(lon),sin(lat),cos(lat)*cos(lon)))*.5+.5,1);}`;
+const CLOUDS=`#version 300 es
+precision highp float;precision highp int;out vec4 o;uniform vec2 size;
+${NOISE}
+void main(){vec2 uv=gl_FragCoord.xy/size;float lon=(uv.x-.5)*6.2831853,lat=(uv.y-.5)*3.14159265;
+ vec3 p=vec3(cos(lat)*sin(lon),sin(lat),cos(lat)*cos(lon));
+ float n=fbm(p*9.,5);o=vec4(n,fbm(p*vec3(3.,7.,3.)+n*1.6,5),noise(p*41.),1);}`;
+
+const DRAW=`#version 300 es
+precision highp float;precision highp int;out vec4 o;
+uniform vec2 centre;uniform float R,time,dmv,orbit;uniform mat3 rot;uniform sampler2D map,fogTex,tileTex,cloudTex;
+${NOISE}
+vec2 toUv(vec3 p){return vec2(atan(p.x,p.z)/6.2831853+.5,asin(clamp(p.y,-1.,1.))/3.14159265+.5);}
+void main(){
+ vec2 s=(gl_FragCoord.xy-centre)/R;float d=length(s);
+ vec3 sun=normalize(vec3(.93,.22,.30));
+ if(d>1.){vec3 sky=vec3(.071,.239,.110);
+  vec2 q=(gl_FragCoord.xy-centre)/R;
+  float neb=smoothstep(1.3,0.,length((q-vec2(.95,.75))*vec2(.8,1.)));
+  if(neb>0.)neb*=smoothstep(.25,.8,textureLod(cloudTex,q*.21+.5,0.).r);
+  sky=mix(sky,vec3(.10,.36,.50),neb*.8);
+  float side=.45+.55*smoothstep(-.6,.9,dot(s/d,normalize(sun.xy)));
+  sky+=vec3(.30,.62,.85)*exp(-(d-1.)*mix(34.,17.,orbit))*side;
+  ivec2 g=ivec2(gl_FragCoord.xy/2.);float st=hash(ivec3(g,7));sky+=step(.996,st)*(.15+.5*hash(ivec3(g,9)));o=vec4(sky,1);return;}
+ float z=sqrt(1.-d*d);vec3 v=vec3(s,z),p=rot*v;
+ vec2 uv=toUv(p),dx=dFdx(uv),dy=dFdy(uv);dx.x-=floor(dx.x+.5);dy.x-=floor(dy.x+.5);
+ vec3 c=textureGrad(map,uv,dx,dy).rgb;
+ vec4 cl=textureGrad(cloudTex,uv+vec2(time*.0008,0),dx,dy);float n=cl.r,swirl=cl.g;
+ // uncharted land: flat slate tiles up close, solid cloud from orbit
+ vec3 t=textureLod(tileTex,uv,0.).rgb*2.-1.;float f=textureLod(fogTex,toUv(normalize(t)),0.).r;
+ vec3 slate=vec3(.245,.285,.335)+(n-.5)*.09+(cl.b-.5)*.03;
+ vec3 veil=mix(vec3(.17,.22,.33),vec3(.62,.68,.78),smoothstep(.35,.70,swirl));
+ float hide=smoothstep(.3,.7,mix(f,textureLod(fogTex,uv+(vec2(n,swirl)-.5)*.05,0.).r,orbit));
+ c=mix(c,mix(slate,veil,orbit),hide*(dmv>.5?.5:1.));
+ c=mix(c,vec3(.78,.83,.90),orbit*smoothstep(.5,.74,swirl)*.75);
+ float day=smoothstep(-.06,.22,dot(v,sun));
+ vec3 night=c*vec3(.24,.28,.42),lit=c*1.12+vec3(.02,.04,.07);
+ vec3 far=mix(night,lit,day);
+ vec3 near=c*mix(.68,1.04,smoothstep(-.35,.45,dot(v,sun)));
+ c=mix(near,far,orbit);
+ c+=vec3(.28,.52,.78)*pow(1.-z,mix(4.,2.6,orbit))*mix(.55,.25+.95*day,orbit);
+ float aa=1.5/R;o=vec4(mix(c,vec3(.22,.45,.52),smoothstep(1.-aa,1.,d)),1);}`;
+
+function program(fs){const pr=gl.createProgram();
+ for(const [t,src] of [[gl.VERTEX_SHADER,VS],[gl.FRAGMENT_SHADER,fs]]){const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));gl.attachShader(pr,s)}
+ gl.linkProgram(pr);if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(pr));return pr}
+function texture(unit,wrapS=gl.REPEAT){const t=gl.createTexture();gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,t);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,wrapS);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);return t}
+
+let draw,U={},mapW,mapH;
+function bakeInto(src,unit,w,h,wrapFilter){
+ const pr=program(src),tex=texture(unit),fb=gl.createFramebuffer();
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,w,h,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+ gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
+ gl.viewport(0,0,w,h);gl.useProgram(pr);gl.uniform2f(gl.getUniformLocation(pr,'size'),w,h);
+ gl.enable(gl.SCISSOR_TEST);for(let y=0;y<h;y+=128){gl.scissor(0,y,w,128);gl.drawArrays(gl.TRIANGLES,0,3);gl.flush()}
+ gl.disable(gl.SCISSOR_TEST);gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.deleteFramebuffer(fb);gl.deleteProgram(pr);
+ if(wrapFilter===gl.NEAREST){gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST)}
+ else{gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR)}}
+function bake(){
+ const big=Math.min(screen.width,screen.height)>600&&gl.getParameter(gl.MAX_TEXTURE_SIZE)>=4096;
+ mapW=big?4096:2048;mapH=mapW/2;
+ bakeInto(BAKE,0,mapW,mapH);bakeInto(TILES,2,2048,1024,gl.NEAREST);bakeInto(CLOUDS,3,1024,512);
+}
+
+// ---- fog: one byte per cell, 255 = hidden, row 0 = south pole
+const FW=1024,FH=512,fog=new Uint8Array(FW*FH);let fogTexture,fogDirty=true;
+const sl=new Float32Array(FW),cl=new Float32Array(FW);
+for(let x=0;x<FW;x++){const l=((x+.5)/FW-.5)*2*Math.PI;sl[x]=Math.sin(l);cl[x]=Math.cos(l)}
+function stamp([lat,lon,r,cover]){
+ const c=vec(lat,lon),rr=r*D,in0=rr*.7;
+ const y0=Math.max(0,Math.floor(((lat-r)/180+.5)*FH)),y1=Math.min(FH-1,Math.ceil(((lat+r)/180+.5)*FH));
+ for(let y=y0;y<=y1;y++){const a=((y+.5)/FH-.5)*Math.PI,ca=Math.cos(a),sa=Math.sin(a);
+  for(let x=0;x<FW;x++){const dot=ca*sl[x]*c[0]+sa*c[1]+ca*cl[x]*c[2];const ang=Math.acos(Math.min(1,dot));if(ang>=rr)continue;
+   let t=Math.max(0,(ang-in0)/(rr-in0));t=t*t*(3-2*t);const i=y*FW+x;
+   fog[i]=cover?Math.max(fog[i],(1-t)*255):Math.min(fog[i],t*255)}}
+ fogDirty=true}
+function rebuildFog(){fog.fill(255);world.fog.forEach(stamp);fogDirty=true}
+const foggedAt=(lat,lon)=>{const x=Math.min(FW-1,Math.floor(((lon/360+.5)%1+1)%1*FW)),y=Math.min(FH-1,Math.max(0,Math.floor((lat/180+.5)*FH)));return fog[y*FW+x]>128};
+
+// ---- world data
+const KEY='ragnarok-globe-winter', TYPES=['continent','ocean','region','city','village','camp','ruin','dungeon','enemy','party','landmark'];
+const FLAT=['continent','ocean','region'];
+const HOUSE='M3 21V9l9-6 9 6v12h-6v-7H9v7z', SKULL='M12 2C7 2 5 5 5 8.5c0 2 1 3 2.500 4v2h9v-2c1.500-1 2.500-2 2.500-4C19 5 17 2 12 2zM9 7.500a1.700 1.700 0 1 1-.01 0zM15 7.500a1.700 1.700 0 1 1-.01 0zM3 16l2-2 16 6-1 3zM21 16l-2-2L3 20l1 3z';
+const ICONS={city:['#4f9dff',HOUSE],village:['#55e05a','M4 21v-9l8-7 8 7v9h-5v-5H9v5z'],camp:['#55e05a','M12 3L2 21h7l3-6 3 6h7z'],
+ ruin:['#c9c4b4','M3 21V7l3 2V5h4v7l3-2v4l3-3V8l5 3v10z'],dungeon:['#f2ef3c',SKULL],enemy:['#f5679f',SKULL],
+ party:['#ffc928','M12 2a4.500 4.500 0 1 1 0 9 4.500 4.500 0 0 1 0-9zM5 22c0-7 3-10 7-10s7 3 7 10z'],landmark:['#b14be0','M12 2l3 7 7 1-5 5 1 7-6-3.500L6 22l1-7-5-5 7-1z']};
+const icon=t=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[t][1]}" fill="${ICONS[t][0]}" fill-rule="evenodd" stroke="#10151a" stroke-width="1.500"/></svg>`;
+const canDM=!location.hostname.endsWith('github.io')||new URLSearchParams(location.search).has('dm');
+let world;
+function clean(w){
+ if(!w||!Array.isArray(w.places)||!Array.isArray(w.fog))throw new Error('not a world file');
+ return {version:1,at:Number(w.at)||0,
+  places:w.places.filter(p=>p&&Number.isFinite(p.lat)&&Number.isFinite(p.lon)).map((p,i)=>({id:String(p.id||'p'+i),name:String(p.name||'Unnamed'),type:TYPES.includes(p.type)?p.type:'landmark',lat:p.lat,lon:p.lon,note:String(p.note||'')})),
+  fog:w.fog.filter(f=>Array.isArray(f)&&f.slice(0,3).every(Number.isFinite)).map(f=>[f[0],f[1],Math.min(40,Math.max(1,f[2])),f[3]?1:0])}}
+const SAMPLES={longsea:'The Long Sea',ymir:'Ymir Ocean',nifl:'Nifl Sheet',rime:'Rime Sheet',fang:'Fang Mountains',vaskmar:'Vaskmar',hrimfold:'Hrimfold',myrkwen:'Myrkwen',sunder:'The Sunderlands',emberhold:'Emberhold',saltwick:'Saltwick'};
+async function load(){
+ const pub=await published();
+ if(canDM){try{const d=localStorage.getItem(KEY);if(d){const w=clean(JSON.parse(d));w.places=w.places.filter(p=>SAMPLES[p.id]!==p.name);if(w.at>=pub.at)return w}}catch(e){}}
+ return pub}
+async function published(){
+ try{const r=await fetch('world.json?t='+Date.now(),{cache:'no-store'});if(r.ok)return clean(await r.json())}catch(e){}
+ return clean(JSON.parse(JSON.stringify(DEFAULT)))}
+function keep(touch=true){if(touch)world.at=Date.now();try{localStorage.setItem(KEY,JSON.stringify(world))}catch(e){}}
+
+// ---- view
+let lon0=-22,lat0=16,zoom=.75,spin=!matchMedia('(prefers-reduced-motion: reduce)').matches;
+let dm=false,tool='move',selected=null,dpr=1,W=0,H=0;
+const radius=()=>Math.min(W,H*.82)*.44*zoom;
+function matrix(){const a=lon0*D,b=lat0*D,cl_=Math.cos(a),sl_=Math.sin(a),cb=Math.cos(b),sb=Math.sin(b);
+ // column-major: view vector -> world vector
+ return [cl_,0,-sl_, -sb*sl_,cb,-sb*cl_, cb*sl_,sb,cb*cl_]}
+function project(lat,lon){const v=vec(lat,lon),m=matrix();const dot=i=>m[i]*v[0]+m[i+1]*v[1]+m[i+2]*v[2];
+ return {x:W/2+dot(0)*radius(),y:H/2-dot(3)*radius(),z:dot(6)}}
+function unproject(px,py){const x=(px-W/2)/radius(),y=-(py-H/2)/radius(),d=x*x+y*y;if(d>1)return null;
+ const z=Math.sqrt(1-d),m=matrix(),w=[0,1,2].map(i=>m[i]*x+m[3+i]*y+m[6+i]*z);
+ return {lat:Math.asin(Math.max(-1,Math.min(1,w[1])))/D,lon:Math.atan2(w[0],w[2])/D}}
+function turn(dx,dy){const k=1/radius()/D;lon0=((lon0-dx*k+540)%360)-180;lat0=Math.max(-85,Math.min(85,lat0+dy*k))}
+const setZoom=z=>zoom=Math.max(.65,Math.min(6,z));
+
+const labelEls=new Map(),sizes=new WeakMap();let stale=true;
+const orbit=()=>{const t=Math.max(0,Math.min(1,(zoom-.85)/.45));return 1-t*t*(3-2*t)};
+function labels(){
+ $('#labels').textContent='';labelEls.clear();stale=true;
+ for(const p of world.places){const b=document.createElement('button'),flat=FLAT.includes(p.type);b.className='lab '+p.type+(flat?' flat':'');b.ariaLabel=p.name;
+  if(flat)b.textContent=p.name.length>12?p.name.replace(' ','\n'):p.name,b.style.whiteSpace='pre';
+  else{b.innerHTML=icon(p.type);const n=document.createElement('span');n.textContent=p.name;b.append(n)}
+  b.onclick=()=>{spin=false;show(p)};$('#labels').append(b);labelEls.set(p,b)}}
+function placeLabels(){
+ const near=1-orbit(),r=radius();$('#labels').style.opacity=near;$('#labels').style.visibility=near<.05?'hidden':'';
+ if(near<.05)return;
+ for(const [p,el] of labelEls){
+  const q=project(p.lat,p.lon),hidden=foggedAt(p.lat,p.lon),flat=FLAT.includes(p.type);
+  const on=q.z>(flat?.3:.12)&&(dm||!hidden||p===selected)&&(p.type!=='region'||zoom>1.7);
+  el.hidden=!on;if(!on)continue;
+  el.classList.toggle('fogged',hidden);
+  let size=sizes.get(el);if(!size||!size[0]){size=[el.offsetWidth,el.offsetHeight];sizes.set(el,size)}const [w,h]=size;
+  if(!flat){el.classList.toggle('named',p===selected||zoom>2.2);el.style.transform=`translate(${q.x-w/2}px,${q.y-h/2}px)`;continue}
+  // follow the curve of the planet: map the name's axes onto the east and south directions at that point
+  const step=.5,c=Math.max(.2,Math.cos(p.lat*D)),e=project(p.lat,p.lon+step/c),n=project(p.lat+step,p.lon),k=1/(step*D*r);
+  const s=Math.min(1.6,Math.max(.7,r/330))*(p.type==='region'?.8:1);
+  const a=(e.x-q.x)*k*s,b=(e.y-q.y)*k*s,cc=(q.x-n.x)*k*s,d=(q.y-n.y)*k*s;
+  el.style.transform=`matrix(${a},${b},${cc},${d},${q.x-a*w/2-cc*h/2},${q.y-b*w/2-d*h/2})`}}
+
+function el(tag,props={},...kids){const e=Object.assign(document.createElement(tag),props);e.append(...kids);return e}
+function close(){card.hidden=true;selected=null;stale=true}
+function show(p){
+ selected=p;card.textContent='';card.hidden=false;stale=true;
+ const shut=el('button',{textContent:'Close',onclick:close});
+ if(!dm){card.append(el('small',{textContent:p.type}),el('h2',{textContent:p.name}),el('p',{textContent:p.note||'Nothing is known yet.'}),el('div',{className:'row'},shut));return}
+ const name=el('input',{id:'pname',value:p.name,ariaLabel:'Name'}),note=el('textarea',{id:'pnote',value:p.note,ariaLabel:'What the players read'});
+ const type=el('select',{id:'ptype',ariaLabel:'Type'},...TYPES.map(t=>el('option',{textContent:t,value:t})));type.value=p.type;
+ const change=()=>{p.name=name.value.trim()||'Unnamed';p.note=note.value;p.type=type.value;keep();labels()};
+ name.oninput=note.oninput=type.onchange=change;
+ const del=el('button',{textContent:'Delete',onclick(){if(del.textContent==='Delete'){del.textContent='Click again to delete';return}world.places.splice(world.places.indexOf(p),1);keep();labels();close()}});
+ const rev=el('button',{textContent:'Reveal around it',onclick(){const s=[r2(p.lat),r2(p.lon),+$('#size').value,0];world.fog.push(s);stamp(s);keep()}});
+ card.append(el('small',{textContent:foggedAt(p.lat,p.lon)?'Hidden from players by fog':'Players can see this'}),name,type,note,el('div',{className:'row'},rev,del,shut));
+}
+function showSave(){
+ selected=null;card.textContent='';card.hidden=false;
+ const json=JSON.stringify(world);
+ const box=el('textarea',{id:'json',value:json,readOnly:true,ariaLabel:'World file'});
+ const copy=el('button',{textContent:'Copy',async onclick(){try{await navigator.clipboard.writeText(json);copy.textContent='Copied'}catch(e){box.select();copy.textContent='Selected, now copy'}}});
+ const file=el('input',{type:'file',id:'file',accept:'.json,application/json',ariaLabel:'Load a world file'});
+ const status=el('small');
+ file.onchange=async()=>{try{world=clean(JSON.parse(await file.files[0].text()));keep();rebuildFog();labels();status.textContent='World loaded.'}catch(e){status.textContent='That file is not a world.json. Pick one saved from this page.'}};
+ const reset=el('button',{textContent:'Discard my draft',async onclick(){if(reset.textContent==='Discard my draft'){reset.textContent='Click again to discard';return}try{localStorage.removeItem(KEY)}catch(e){}world=await published();rebuildFog();labels();close()}});
+ const buttons=el('div',{className:'row'},copy);
+ if(!/claude/.test(location.hostname))buttons.append(el('button',{textContent:'Download world.json',onclick(){const a=el('a',{href:URL.createObjectURL(new Blob([json],{type:'application/json'})),download:'world.json'});a.click()}}));
+ card.append(el('h2',{textContent:'Backup'}),el('p',{textContent:'A copy of your whole world. Keep one somewhere safe, or load one back here.'}),box,buttons,el('small',{textContent:'Load a saved world:'}),file,status,el('div',{className:'row'},reset,el('button',{textContent:'Close',onclick:close})));
+}
+
+// ---- input
+const r2=n=>Math.round(n*100)/100, pts=new Map();let moved=0,lastDab=null,painting=false,pinch=0,strokeStart=[];
+function dab(e){const g=unproject(e.clientX,e.clientY);if(!g)return;const r=+$('#size').value,v=vec(g.lat,g.lon);
+ if(lastDab&&Math.acos(Math.min(1,v[0]*lastDab[0]+v[1]*lastDab[1]+v[2]*lastDab[2]))<r*D*.35)return;
+ lastDab=v;const s=[r2(g.lat),r2(g.lon),r,tool==='cover'?1:0];world.fog.push(s);stamp(s)}
+canvas.addEventListener('pointerdown',e=>{canvas.setPointerCapture(e.pointerId);pts.set(e.pointerId,e);spin=false;
+ if(pts.size===1){moved=0;painting=dm&&e.button===0&&(tool==='reveal'||tool==='cover');lastDab=null;if(painting){strokeStart.push(world.fog.length);dab(e)}}
+ else{painting=false;moved=99}});
+canvas.addEventListener('pointermove',e=>{const o=pts.get(e.pointerId);if(!o)return;const dx=e.clientX-o.clientX,dy=e.clientY-o.clientY;pts.set(e.pointerId,e);moved+=Math.abs(dx)+Math.abs(dy);
+ if(pts.size===2){const [a,b]=[...pts.values()],d=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);if(pinch)setZoom(zoom*d/pinch);pinch=d;turn(dx/2,dy/2)}
+ else if(painting)dab(e);else turn(dx,dy)});
+function up(e){if(!pts.delete(e.pointerId))return;pinch=0;if(pts.size)return;
+ if(painting){painting=false;keep();return}
+ if(e.type==='pointerup'&&moved<6&&dm&&tool==='add'){const g=unproject(e.clientX,e.clientY);if(!g)return;
+  const p=P('p'+Date.now().toString(36),'New place','village',r2(g.lat),r2(g.lon),'');world.places.push(p);keep();labels();show(p);$('#pname').select()}}
+canvas.addEventListener('pointerup',up);canvas.addEventListener('pointercancel',up);
+canvas.addEventListener('contextmenu',e=>e.preventDefault());
+stage.addEventListener('wheel',e=>{e.preventDefault();spin=false;setZoom(zoom*Math.exp(-e.deltaY*.0015))},{passive:false});
+addEventListener('keydown',e=>{if(/INPUT|TEXTAREA|SELECT/.test(e.target.tagName))return;const k={ArrowLeft:[60,0],ArrowRight:[-60,0],ArrowUp:[0,60],ArrowDown:[0,-60]}[e.key];
+ if(k){turn(...k);spin=false;e.preventDefault()}if(e.key==='+'||e.key==='=')setZoom(zoom*1.25);if(e.key==='-')setZoom(zoom/1.25);if(e.key==='Escape')close()});
+
+$('#dm').hidden=!canDM;
+function enterDM(){dm=!dm;spin=false;$('#dm').setAttribute('aria-pressed',dm);$('#dm').textContent=dm?'Back to player view':'DM tools';$('#tools').hidden=!dm;close();setTool('move');if(dm&&orbit()>0)setZoom(1.3);
+ $('#hint').textContent=dm?'DM view: fog is see-through. With a brush, right-drag or use two fingers to turn.':'Drag to turn · Scroll or pinch to zoom in to the map';stale=true}
+$('#dm').onclick=async()=>{
+ if(!dm&&!unlocked){let saved='';try{saved=localStorage.getItem(TOKEN)||''}catch(e){}
+  if(saved){try{await unlock(saved)}catch(e){}}
+  if(!unlocked){askKey();return}}
+ enterDM()};
+$('#publish').hidden=!onPages;$('#publish').onclick=publish;
+function setTool(t){tool=t;document.querySelectorAll('[data-tool]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.tool===t));stage.classList.toggle('brush',t!=='move')}
+document.querySelectorAll('[data-tool]').forEach(b=>b.onclick=()=>setTool(b.dataset.tool));
+$('#undo').onclick=()=>{if(!world.fog.length)return;const n=strokeStart.length?strokeStart.pop():world.fog.length-1;world.fog.length=Math.min(n,world.fog.length-1);rebuildFog();keep()};
+$('#save').onclick=showSave;
+
+const calm=matchMedia('(prefers-reduced-motion: reduce)').matches;let seen='',drawn=0,prev=0;
+function frame(t){
+ requestAnimationFrame(frame);
+ dpr=Math.min(devicePixelRatio||1,1.5);W=stage.clientWidth;H=stage.clientHeight;
+ const cw=Math.round(W*dpr),ch=Math.round(H*dpr);if(canvas.width!==cw||canvas.height!==ch){canvas.width=cw;canvas.height=ch}
+ if(spin)lon0=((lon0+Math.min(50,t-prev)*.0018+180)%360)-180;prev=t;
+ const view=[lon0,lat0,zoom,W,H,dm,dpr].join(),moved=view!==seen,o=orbit();
+ // a still map costs nothing; drifting clouds (seen from orbit) refresh at 15 frames a second
+ if(!(moved||stale||fogDirty||(o>0&&!calm&&t-drawn>66)))return;
+ const relabel=moved||stale||fogDirty;seen=view;stale=false;drawn=t;
+ if(fogDirty){gl.activeTexture(gl.TEXTURE1);gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,FW,FH,gl.RED,gl.UNSIGNED_BYTE,fog);fogDirty=false}
+ gl.viewport(0,0,cw,ch);gl.useProgram(draw);
+ gl.uniform2f(U.centre,cw/2,ch/2);gl.uniform1f(U.R,radius()*dpr);gl.uniform1f(U.time,calm?0:t/1000);
+ gl.uniform1f(U.dmv,dm?1:0);gl.uniform1f(U.orbit,o);gl.uniformMatrix3fv(U.rot,false,matrix());gl.drawArrays(gl.TRIANGLES,0,3);
+ if(relabel)placeLabels()}
+
+async function start(){
+ world=await load();
+ try{bake();draw=program(DRAW)}catch(e){$('#msg').textContent='The globe could not be drawn on this device. '+e.message;return}
+ for(const n of ['centre','R','time','dmv','orbit','rot','map','fogTex','tileTex','cloudTex'])U[n]=gl.getUniformLocation(draw,n);
+ gl.useProgram(draw);gl.uniform1i(U.map,0);gl.uniform1i(U.fogTex,1);gl.uniform1i(U.tileTex,2);gl.uniform1i(U.cloudTex,3);
+ gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);fogTexture=texture(1);gl.texImage2D(gl.TEXTURE_2D,0,gl.R8,FW,FH,0,gl.RED,gl.UNSIGNED_BYTE,null);
+ rebuildFog();labels();$('#msg').hidden=true;requestAnimationFrame(frame)}
+// ---- music: an original Nordic-style piece played live by the browser. A music.mp3 beside the page replaces it.
+const BEAT=60/76, hz=n=>440*Math.pow(2,(n-69)/12);
+// bowed melody in D minor (dorian): [midi note or 0 for rest, beats]
+const TUNE=[[62,2],[65,1],[67,1],[69,3],[67,1],[65,2],[64,1],[65,1],[62,4],
+ [69,2],[72,1],[71,1],[69,2],[67,2],[65,1],[67,1],[69,1],[65,1],[64,4],
+ [62,1],[62,1],[69,2],[74,3],[72,1],[69,2],[67,1],[65,1],[67,4],
+ [65,2],[64,1],[60,1],[62,6],[0,2],[0,8]];
+function band(ctx){
+ const out=ctx.createGain();out.gain.value=.8;
+ const comp=ctx.createDynamicsCompressor();out.connect(comp);comp.connect(ctx.destination);
+ const hall=ctx.createConvolver(),ir=ctx.createBuffer(2,ctx.sampleRate*3,ctx.sampleRate);
+ for(let c=0;c<2;c++){const d=ir.getChannelData(c);for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,3)}
+ hall.buffer=ir;const wet=ctx.createGain();wet.gain.value=.35;hall.connect(wet);wet.connect(out);
+ const noise=ctx.createBuffer(1,ctx.sampleRate*2,ctx.sampleRate),nd=noise.getChannelData(0);for(let i=0;i<nd.length;i++)nd[i]=Math.random()*2-1;
+ const send=(node,dry=1,rev=1)=>{const a=ctx.createGain(),b=ctx.createGain();a.gain.value=dry;b.gain.value=rev;node.connect(a);node.connect(b);a.connect(out);b.connect(hall)};
+ // a voice with a swelling envelope through a filter
+ function tone(t,len,f,{type='sawtooth',vol=.1,cut=1200,q=1,attack=.2,release=.4,vib=0,kind='lowpass'}={}){
+  const o=ctx.createOscillator(),fl=ctx.createBiquadFilter(),g=ctx.createGain();o.type=type;o.frequency.value=f;fl.type=kind;fl.frequency.value=cut;fl.Q.value=q;
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(vol,t+attack);g.gain.setValueAtTime(vol,t+Math.max(attack,len-release));g.gain.linearRampToValueAtTime(0,t+len+release);
+  if(vib){const l=ctx.createOscillator(),d=ctx.createGain();l.frequency.value=5;d.gain.value=vib;l.connect(d);d.connect(o.detune);l.start(t);l.stop(t+len+release)}
+  o.connect(fl);fl.connect(g);send(g);o.start(t);o.stop(t+len+release+.05)}
+ function drum(t,vol){
+  const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.setValueAtTime(115,t);o.frequency.exponentialRampToValueAtTime(48,t+.16);
+  g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(.001,t+.7);o.connect(g);send(g,1,.6);o.start(t);o.stop(t+.75);
+  const n=ctx.createBufferSource(),f=ctx.createBiquadFilter(),h=ctx.createGain();n.buffer=noise;f.type='lowpass';f.frequency.value=900;
+  h.gain.setValueAtTime(vol*.5,t);h.gain.exponentialRampToValueAtTime(.001,t+.12);n.connect(f);f.connect(h);send(h,1,.6);n.start(t);n.stop(t+.15)}
+ function wind(t,len){
+  const n=ctx.createBufferSource(),f=ctx.createBiquadFilter(),g=ctx.createGain();n.buffer=noise;n.loop=true;f.type='bandpass';f.Q.value=3;
+  f.frequency.setValueAtTime(300,t);f.frequency.linearRampToValueAtTime(700,t+len*.5);f.frequency.linearRampToValueAtTime(300,t+len);
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(.045,t+len*.4);g.gain.linearRampToValueAtTime(0,t+len);n.connect(f);f.connect(g);send(g);n.start(t);n.stop(t+len)}
+ // one round of the tune; returns how long it lasts in seconds
+ function round(t0,count){
+  const total=TUNE.reduce((a,n)=>a+n[1],0),bars=total/4;
+  for(let b=0;b<bars;b++){const t=t0+b*4*BEAT,root=[38,38,36,38,38,36,38,36,38,38,36,38,36,38,38,38][b%16];
+   tone(t,4*BEAT,hz(root),{vol:.075,cut:420,attack:1,release:1});tone(t,4*BEAT,hz(root+7)*1.003,{vol:.045,cut:520,attack:1.2,release:1});
+   if(b>=2){drum(t,.7);drum(t+1.5*BEAT,.3);drum(t+2*BEAT,.5);if(b%2)drum(t+3.5*BEAT,.25);if(b%4===3)drum(t+3*BEAT,.4)}
+   if(b%4===0)wind(t,16*BEAT);
+   if(count%2&&b%2===0)for(const [f,v] of [[520,.09],[900,.05]])tone(t,7*BEAT,hz(root+12),{vol:v,cut:f,q:6,kind:'bandpass',attack:1.5,release:1.5,vib:12});
+   if(b%8===6)tone(t,6*BEAT,hz(50),{vol:.1,cut:650,attack:.7,release:1.2})}
+  let t=t0+(count?0:8*BEAT);
+  for(const [n,len] of TUNE){if(n&&t<t0+total*BEAT)tone(t,len*BEAT*.95,hz(n),{vol:.085,cut:1900,attack:.12,release:.25,vib:14});t+=len*BEAT}
+  return total*BEAT}
+ return {round}}
+
+const musicButton=$('#music');let playing=false,actx=null,track=null,timer=null,next=0,rounds=0,custom=null;
+fetch('music.mp3',{method:'HEAD'}).then(r=>{if(r.ok&&/audio|octet/.test(r.headers.get('content-type')||'')){custom=new Audio('music.mp3');custom.loop=true;custom.volume=.6}}).catch(()=>{});
+function schedule(){if(actx.currentTime>next-3){next+=track.round(Math.max(next,actx.currentTime+.1),rounds++)}}
+function setMusic(on){
+ playing=on;musicButton.setAttribute('aria-pressed',on);musicButton.textContent=on?'♪ Music on':'♪ Music off';
+ if(on){
+  if(custom){custom.play().catch(()=>setMusic(false));return}
+  if(!actx){const AC=window.AudioContext||window.webkitAudioContext;if(!AC){musicButton.textContent='No sound here';return}actx=new AC();track=band(actx)}
+  actx.resume();clearInterval(timer);timer=setInterval(schedule,500);schedule()}
+ else{if(custom)custom.pause();if(actx){clearInterval(timer);actx.suspend()}}}
+const remember=v=>{try{localStorage.setItem('ragnarok-music',v)}catch(e){}};
+musicButton.onclick=()=>{setMusic(!playing);remember(playing?'on':'off')};
+// browsers only allow sound after a click, so the music begins with the first one unless it was switched off
+function firstTouch(e){if(e.target===musicButton)return;removeEventListener('pointerup',firstTouch);let off=false;try{off=localStorage.getItem('ragnarok-music')==='off'}catch(x){}if(!off&&!playing)setMusic(true)}
+addEventListener('pointerup',firstTouch);
+musicButton.addEventListener('click',()=>removeEventListener('pointerup',firstTouch));
+document.addEventListener('visibilitychange',()=>{if(!playing)return;if(document.hidden){custom?custom.pause():actx.suspend()}else{custom?custom.play():actx.resume()}});
+
+setTimeout(start,30);
+</script>
+</body>
+</html>
